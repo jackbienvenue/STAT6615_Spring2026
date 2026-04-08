@@ -1,0 +1,350 @@
+---
+title: "Homework 3: Supplementary Code"
+author: "Jack Bienvenue"
+date: "2026-05-01"
+format: html
+toc: true
+---
+
+```{python, echo=False, message=False, warning=False}
+import cvxpy as cp
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn.tree import DecisionTreeRegressor
+import torch
+import torch.nn as nn
+```
+
+# Problem 2, Part 2
+
+```{python}
+x = cp.Variable(3, pos=True)  # x1, x2, x3 all positive
+
+obj = (
+  cp.inv_pos(x[0]) + 2*cp.inv_pos(x[1]) + 3*cp.inv_pos(x[2])
+)
+
+constraints = [
+    3*x[0] + 2*x[1] + x[2] <= 2,
+    x[0] + x[1] + x[2] == 1,
+]
+
+prob = cp.Problem(cp.Minimize(obj), constraints)
+prob.solve()
+
+print(
+ f"x1 = {x[0].value:.6f}, x2 = {x[1].value:.6f}, x3 = {x[2].value:.6f}"
+    )
+print(f"Optimal value = {prob.value:.6f}")
+```
+
+# Problem 3
+
+```{python}
+x = np.linspace(-4, 6, 1000)
+
+def f(x):
+    return np.where(x <= 0, -x, np.where(x <= 2, 0.5*x, x - 1))
+
+def e1f(x):
+    return np.where(x <= -1,   -x - 0.5,
+           np.where(x <= 0.5,   0.5*x**2,
+           np.where(x <= 2.5,   0.5*x - 0.125,
+           np.where(x <= 3,     1 + 0.5*(x-2)**2,
+                                x - 1.5))))
+
+plt.figure(figsize=(8, 4))
+plt.plot(x, f(x),   label=r'$f(x)$',     linewidth=2)
+plt.plot(x, e1f(x), label=r'$e_{1f}(x)$', linewidth=2, linestyle='--')
+plt.ylim(-1, 4)
+plt.xlabel('x')
+plt.legend()
+plt.title(r'Piecewise fucntion $f$ and corresponding Moreau envelope $e_{1f}$')
+plt.tight_layout()
+plt.savefig('./problem3_plot.png')
+plt.show()
+```
+
+# Problem 8
+
+## 8.2
+
+```{python problem8_2}
+rng = np.random.default_rng(585858)
+
+# Generation of simulated data
+
+## Define sigmoid function p(x)
+def sigmoid(x):
+    return np.where(x >= 0,
+                    1.0 / (1.0 + np.exp(-x)),
+                    np.exp(x) / (1.0 + np.exp(x)))
+
+## Define F(X)
+def F_true(X):
+    """F(X) = 10 * sum_{j=1}^6 X_j * (1 + sum_{k=1}^6 (-1)^k X_k)."""
+    sum_j = X[:, :6].sum(axis=1)
+    inner = 1.0 + sum((-1)**k * X[:, k - 1] for k in range(1, 7))
+    return 10.0 * sum_j * inner
+
+## Function for simulation of data
+def simulate(n, rng):
+    X = rng.standard_normal((n, 10))
+    Y = rng.binomial(1, sigmoid(F_true(X)))
+    return X, Y
+
+## Define training sample and much larger testing sample
+X_tr, Y_tr = simulate(2_000,   rng)
+X_te, Y_te = simulate(100_000, rng)
+
+# Gradient boost (with NLL loss and stumps) 
+## initialize boosting iterations and learning rate
+M, nu = 500, 0.1
+
+## Proportion of positive class in training data
+p0   = Y_tr.mean().clip(1e-6, 1 - 1e-6)
+
+## Initial log-odds based on p0
+F_tr = np.full(len(Y_tr), np.log(p0 / (1 - p0))) 
+
+## Initial log-odds for test data (same as training b/c we have no model yet)
+F_te = np.full(len(Y_te), np.log(p0 / (1 - p0)))
+
+test_errors = []
+
+## Run iterations of gradient boosting
+for m in range(M):
+    # Pseudo-residuals: negative gradient of NLL w.r.t. F
+    p_tr = sigmoid(F_tr)
+    r    = Y_tr - p_tr
+
+    # Fit regression stump to pseudo-residuals
+    stump = DecisionTreeRegressor(max_depth=1)
+    stump.fit(X_tr, r)
+
+    # Newton update per terminal region
+    leaf_tr = stump.apply(X_tr)
+    leaf_te = stump.apply(X_te)
+    delta_tr = np.zeros(len(Y_tr))
+    delta_te = np.zeros(len(Y_te))
+
+    for leaf_id in np.unique(leaf_tr):
+        idx_tr = leaf_tr == leaf_id
+        p_leaf = p_tr[idx_tr]
+        gamma  = r[idx_tr].sum() / ((p_leaf * (1 - p_leaf)).sum() + 1e-12)
+        delta_tr[idx_tr] = gamma
+        delta_te[leaf_te == leaf_id] = gamma
+
+    F_tr += nu * delta_tr
+    F_te += nu * delta_te
+
+    test_errors.append(np.mean((sigmoid(F_te) >= 0.5).astype(int) != Y_te))
+
+# plot of test error versus stump count
+fig, ax = plt.subplots(figsize=(8, 4.5))
+ax.scatter(range(1, M + 1), test_errors, s=5, alpha=0.55, color='steelblue')
+ax.axhline(min(test_errors), color='tomato', linestyle='--', linewidth=1,
+           label=f"Min error = {min(test_errors):.3f} (iter {np.argmin(test_errors)+1})")
+ax.set_xlabel("Number of Stumps")
+ax.set_ylabel("Test Misclassification Rate")
+ax.set_title("Gradient Boosting — Decision Tree Stumps (NLL loss, ν=0.1)")
+ax.legend(); ax.grid(True, linestyle='--', alpha=0.35)
+plt.tight_layout()
+plt.show()
+```
+
+## 8.3
+
+```{python}
+## Gradient Boosting with Larger Trees
+def run_gbm(X_tr, Y_tr, X_te, Y_te, max_depth, M=500, nu=0.1):
+    p0   = Y_tr.mean().clip(1e-6, 1 - 1e-6)
+    F_tr = np.full(len(Y_tr), np.log(p0 / (1 - p0)))
+    F_te = np.full(len(Y_te), np.log(p0 / (1 - p0)))
+    errors = []
+    for m in range(M):
+        p_tr = sigmoid(F_tr)
+        r    = Y_tr - p_tr
+        tree = DecisionTreeRegressor(max_depth=max_depth)
+        tree.fit(X_tr, r)
+        leaf_tr  = tree.apply(X_tr)
+        leaf_te  = tree.apply(X_te)
+        delta_tr = np.zeros(len(Y_tr))
+        delta_te = np.zeros(len(Y_te))
+        for leaf_id in np.unique(leaf_tr):
+            idx_tr = leaf_tr == leaf_id
+            p_leaf = p_tr[idx_tr]
+            gamma  = r[idx_tr].sum() / ((p_leaf * (1 - p_leaf)).sum() + 1e-12)
+            delta_tr[idx_tr] = gamma
+            delta_te[leaf_te == leaf_id] = gamma
+        F_tr += nu * delta_tr
+        F_te += nu * delta_te
+        errors.append(np.mean((sigmoid(F_te) >= 0.5).astype(int) != Y_te))
+    return errors
+
+M = 500
+depths = [1, 2, 3, 5, 8]
+colors = ['steelblue', 'darkorange', 'seagreen', 'mediumpurple', 'crimson']
+
+fig, ax = plt.subplots(figsize=(9, 5))
+for depth, color in zip(depths, colors):
+    errs = run_gbm(X_tr, Y_tr, X_te, Y_te, max_depth=depth, M=M)
+    label = f"depth={depth}  (min={min(errs):.3f})"
+    ax.scatter(range(1, M+1), errs, s=5, alpha=0.45, color=color, label=label)
+
+ax.set_xlabel("Number of Trees")
+ax.set_ylabel("Test Misclassification Rate")
+ax.set_title("Gradient Boosting — Tree Depth Comparison (NLL loss, ν=0.1)")
+ax.legend(fontsize=9, markerscale=2)
+ax.grid(True, linestyle='--', alpha=0.35)
+plt.tight_layout()
+plt.show()
+```
+
+# Problem 9
+
+## 9.1
+
+```{python}
+torch.manual_seed(585858)
+
+# ── Data generating process ───────────────────────────────────────────────
+def generate_data(n, rng):
+    X  = rng.standard_normal((n, 2))
+    Z  = rng.standard_normal(n)
+    a1 = np.array([3.0,  3.0])
+    a2 = np.array([3.0, -3.0])
+    Y  = sigmoid(X @ a1) + (X @ a2)**2 + 0.30 * Z
+    return X.astype(np.float32), Y.astype(np.float32)
+
+rng_9 = np.random.default_rng(585858)
+X_tr9, Y_tr9 = generate_data(100,  rng_9)
+X_te9, Y_te9 = generate_data(1000, rng_9)
+
+# Standardize Y so MSE is on a comparable scale
+Y_mean, Y_std = Y_tr9.mean(), Y_tr9.std()
+Y_tr9_s = (Y_tr9 - Y_mean) / Y_std
+Y_te9_s = (Y_te9 - Y_mean) / Y_std
+
+Xtr9_t = torch.from_numpy(X_tr9)
+Ytr9_t = torch.from_numpy(Y_tr9_s).unsqueeze(1)
+Xte9_t = torch.from_numpy(X_te9)
+Yte9_t = torch.from_numpy(Y_te9_s).unsqueeze(1)
+
+def make_net_1layer(n_hidden=10):
+    return nn.Sequential(nn.Linear(2, n_hidden), nn.Tanh(), nn.Linear(n_hidden, 1))
+
+def train_net(model, Xtr, Ytr, Xte, Yte, epochs=1000, lr=0.01, weight_decay=0.0):
+    opt     = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+    loss_fn = nn.MSELoss()
+    tr_errs, te_errs = [], []
+    for _ in range(epochs):
+        model.train(); opt.zero_grad()
+        loss_fn(model(Xtr), Ytr).backward(); opt.step()
+        model.eval()
+        with torch.no_grad():
+            tr_errs.append(loss_fn(model(Xtr), Ytr).item())
+            te_errs.append(loss_fn(model(Xte), Yte).item())
+    return tr_errs, te_errs
+
+weight_decays = [0.0, 1e-4, 1e-2, 0.1]
+wd_labels     = ['0 (no regularization)', '1e-4', '1e-2', '0.1']
+wd_colors     = ['steelblue', 'seagreen', 'darkorange', 'crimson']
+epochs        = 1000
+
+fig, axes = plt.subplots(2, 2, figsize=(11, 7), sharex=True)
+axes = axes.flatten()
+for ax, wd, label, color in zip(axes, weight_decays, wd_labels, wd_colors):
+    torch.manual_seed(585858)
+    model  = make_net_1layer(10)
+    tr, te = train_net(model, Xtr9_t, Ytr9_t, Xte9_t, Yte9_t,
+                       epochs=epochs, lr=0.01, weight_decay=wd)
+    ax.plot(range(1, epochs+1), tr, color=color, lw=1.5, label='Train MSE')
+    ax.plot(range(1, epochs+1), te, color=color, lw=1.5, ls='--', label='Test MSE')
+    ax.set_title(f'Weight decay = {label}\n'
+                 f'(min train={min(tr):.3f}, min test={min(te):.3f})', fontsize=10)
+    ax.legend(fontsize=9); ax.set_xlabel('Epoch')
+    ax.set_ylabel('MSE (standardized Y)')
+    ax.grid(True, ls='--', alpha=0.35); ax.set_ylim(0, 2.5)
+
+fig.suptitle('Problem 9.1 — Single Hidden Layer (10 units): Weight Decay Comparison',
+             fontsize=12)
+plt.tight_layout()
+plt.show()
+```
+
+## 9.2
+
+```{python}
+def make_net_depth(n_layers, n_hidden=10, dropout_p=0.0):
+    layers = [nn.Linear(2, n_hidden), nn.LeakyReLU(0.1)]
+    for _ in range(n_layers - 1):
+        if dropout_p > 0:
+            layers.append(nn.Dropout(dropout_p))
+        layers += [nn.Linear(n_hidden, n_hidden), nn.LeakyReLU(0.1)]
+    layers.append(nn.Linear(n_hidden, 1))
+    for m in layers:
+        if isinstance(m, nn.Linear):
+            nn.init.kaiming_normal_(m.weight, a=0.1)
+            nn.init.zeros_(m.bias)
+    return nn.Sequential(*layers)
+
+def train_es(model, Xtr, Ytr, Xte, Yte,
+             epochs=3000, lr=0.005, weight_decay=1e-4, patience=200):
+    opt     = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+    sched   = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=100, factor=0.5)
+    loss_fn = nn.MSELoss()
+    tr_errs, te_errs = [], []
+    best_te, wait, best_ep = np.inf, 0, 0
+    for ep in range(epochs):
+        model.train(); opt.zero_grad()
+        loss = loss_fn(model(Xtr), Ytr)
+        loss.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        opt.step()
+        model.eval()
+        with torch.no_grad():
+            tr_mse = loss_fn(model(Xtr), Ytr).item()
+            te_mse = loss_fn(model(Xte), Yte).item()
+        tr_errs.append(tr_mse); te_errs.append(te_mse)
+        sched.step(te_mse)
+        if te_mse < best_te - 1e-5:
+            best_te, wait, best_ep = te_mse, 0, ep
+        else:
+            wait += 1
+        if wait >= patience:
+            break
+    return tr_errs, te_errs, best_ep + 1
+
+depths = list(range(1, 11))
+dropout_sched = {1:0.0, 2:0.0, 3:0.0, 4:0.05, 5:0.05,
+                 6:0.1,  7:0.1,  8:0.15, 9:0.15, 10:0.2}
+
+cmap = plt.colormaps.get_cmap('tab10')
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5))
+best_te_list, stop_ep_list = [], []
+
+for i, d in enumerate(depths):
+    torch.manual_seed(585858)
+    model = make_net_depth(d, n_hidden=10, dropout_p=dropout_sched[d])
+    tr, te, stopped = train_es(model, Xtr9_t, Ytr9_t, Xte9_t, Yte9_t,
+                                epochs=3000, lr=0.005, weight_decay=1e-4, patience=200)
+    ax1.plot(range(1, len(te)+1), te, color=cmap(i/10), lw=1.2, label=f'depth={d}')
+    best_te_list.append(min(te)); stop_ep_list.append(stopped)
+
+ax1.set_xlabel('Epoch'); ax1.set_ylabel('Test MSE (standardized Y)')
+ax1.set_title('Test Error Curves by Depth\n(LeakyReLU + dropout + early stopping)')
+ax1.legend(fontsize=8, ncol=2); ax1.grid(True, ls='--', alpha=0.35)
+
+ax2.bar(depths, best_te_list,
+        color=[cmap(i/10) for i in range(len(depths))], edgecolor='k', lw=0.5)
+for d, ep, val in zip(depths, stop_ep_list, best_te_list):
+    ax2.text(d, val + 0.005, f'ep={ep}', ha='center', va='bottom', fontsize=7)
+ax2.set_xlabel('Number of Hidden Layers')
+ax2.set_ylabel('Best Test MSE (standardized Y)')
+ax2.set_title('Best Test MSE & Early-Stopping Epoch by Depth')
+ax2.set_xticks(depths); ax2.grid(True, ls='--', alpha=0.35, axis='y')
+
+fig.suptitle('Problem 9.2 — Varying Depth (1–10 hidden layers, 10 units each)', fontsize=12)
+plt.tight_layout(); plt.show()
+```
