@@ -206,9 +206,9 @@ plt.show()
 ## 9.1
 
 ```{python}
-torch.manual_seed(585858)
+torch.manual_seed(6615)
 
-# ── Data generating process ───────────────────────────────────────────────
+# Data generation
 def generate_data(n, rng):
     X  = rng.standard_normal((n, 2))
     Z  = rng.standard_normal(n)
@@ -276,75 +276,132 @@ plt.show()
 ## 9.2
 
 ```{python}
-def make_net_depth(n_layers, n_hidden=10, dropout_p=0.0):
-    layers = [nn.Linear(2, n_hidden), nn.LeakyReLU(0.1)]
+# ── Network builder (ReLU, no LeakyReLU) ─────────────────────────────────
+def make_net(n_layers, n_hidden=10, dropout_p=0.0):
+    layers = [nn.Linear(2, n_hidden), nn.ReLU()]
     for _ in range(n_layers - 1):
         if dropout_p > 0:
             layers.append(nn.Dropout(dropout_p))
-        layers += [nn.Linear(n_hidden, n_hidden), nn.LeakyReLU(0.1)]
+        layers += [nn.Linear(n_hidden, n_hidden), nn.ReLU()]
     layers.append(nn.Linear(n_hidden, 1))
     for m in layers:
         if isinstance(m, nn.Linear):
-            nn.init.kaiming_normal_(m.weight, a=0.1)
+            nn.init.kaiming_normal_(m.weight)
             nn.init.zeros_(m.bias)
     return nn.Sequential(*layers)
 
-def train_es(model, Xtr, Ytr, Xte, Yte,
-             epochs=3000, lr=0.005, weight_decay=1e-4, patience=200):
+# ── Training function ─────────────────────────────────────────────────────
+# patience=None means early stopping is disabled (runs all epochs)
+def train(model, Xtr, Ytr, Xte, Yte,
+          epochs=1000, lr=0.005, weight_decay=1e-4, patience=None):
     opt     = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
-    sched   = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=100, factor=0.5)
     loss_fn = nn.MSELoss()
     tr_errs, te_errs = [], []
     best_te, wait, best_ep = np.inf, 0, 0
+
     for ep in range(epochs):
         model.train(); opt.zero_grad()
-        loss = loss_fn(model(Xtr), Ytr)
-        loss.backward()
+        loss_fn(model(Xtr), Ytr).backward()
         nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         opt.step()
+
         model.eval()
         with torch.no_grad():
             tr_mse = loss_fn(model(Xtr), Ytr).item()
             te_mse = loss_fn(model(Xte), Yte).item()
-        tr_errs.append(tr_mse); te_errs.append(te_mse)
-        sched.step(te_mse)
+        tr_errs.append(tr_mse)
+        te_errs.append(te_mse)
+
         if te_mse < best_te - 1e-5:
             best_te, wait, best_ep = te_mse, 0, ep
         else:
             wait += 1
-        if wait >= patience:
+        if patience is not None and wait >= patience:
             break
+
     return tr_errs, te_errs, best_ep + 1
 
+# ── Experiment config ─────────────────────────────────────────────────────
+EPOCHS   = 1000
+PATIENCE = 150   # used when early stopping is ON
+DROPOUT  = 0.1   # fixed rate when dropout is ON (same for all depths, isolates effect)
+SEED     = 585858
+
+configs = [
+    {'label': 'Baseline (no reg)',      'dropout': 0.0,     'patience': None},
+    {'label': 'Early stopping only',    'dropout': 0.0,     'patience': PATIENCE},
+    {'label': 'Dropout only',           'dropout': DROPOUT, 'patience': None},
+    {'label': 'Dropout + Early stop',   'dropout': DROPOUT, 'patience': PATIENCE},
+]
+cfg_colors  = ['steelblue', 'seagreen', 'darkorange', 'crimson']
+cfg_styles  = ['-', '--', '-.', ':']
+
 depths = list(range(1, 11))
-dropout_sched = {1:0.0, 2:0.0, 3:0.0, 4:0.05, 5:0.05,
-                 6:0.1,  7:0.1,  8:0.15, 9:0.15, 10:0.2}
 
-cmap = plt.colormaps.get_cmap('tab10')
-fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5))
-best_te_list, stop_ep_list = [], []
+# ── Run all experiments, store results ───────────────────────────────────
+# results[d][cfg_idx] = (tr_errs, te_errs, stopped_ep)
+results = {}
+for d in depths:
+    results[d] = []
+    for cfg in configs:
+        torch.manual_seed(SEED)
+        model = make_net(d, n_hidden=10, dropout_p=cfg['dropout'])
+        tr, te, stopped = train(
+            model, Xtr9_t, Ytr9_t, Xte9_t, Yte9_t,
+            epochs=EPOCHS, lr=0.005, weight_decay=1e-4,
+            patience=cfg['patience']
+        )
+        results[d].append((tr, te, stopped))
 
-for i, d in enumerate(depths):
-    torch.manual_seed(585858)
-    model = make_net_depth(d, n_hidden=10, dropout_p=dropout_sched[d])
-    tr, te, stopped = train_es(model, Xtr9_t, Ytr9_t, Xte9_t, Yte9_t,
-                                epochs=3000, lr=0.005, weight_decay=1e-4, patience=200)
-    ax1.plot(range(1, len(te)+1), te, color=cmap(i/10), lw=1.2, label=f'depth={d}')
-    best_te_list.append(min(te)); stop_ep_list.append(stopped)
+# ── Figure 1–3: one figure per depth group, test MSE curves ──────────────
+depth_groups = [(1, 3, 'Shallow'), (4, 7, 'Medium'), (8, 10, 'Deep')]
 
-ax1.set_xlabel('Epoch'); ax1.set_ylabel('Test MSE (standardized Y)')
-ax1.set_title('Test Error Curves by Depth\n(LeakyReLU + dropout + early stopping)')
-ax1.legend(fontsize=8, ncol=2); ax1.grid(True, ls='--', alpha=0.35)
+for (d_lo, d_hi, group_label) in depth_groups:
+    group_depths = list(range(d_lo, d_hi + 1))
+    n = len(group_depths)
+    fig, axes = plt.subplots(1, n, figsize=(4.5 * n, 4.5), sharey=True)
+    if n == 1:
+        axes = [axes]
 
-ax2.bar(depths, best_te_list,
-        color=[cmap(i/10) for i in range(len(depths))], edgecolor='k', lw=0.5)
-for d, ep, val in zip(depths, stop_ep_list, best_te_list):
-    ax2.text(d, val + 0.005, f'ep={ep}', ha='center', va='bottom', fontsize=7)
-ax2.set_xlabel('Number of Hidden Layers')
-ax2.set_ylabel('Best Test MSE (standardized Y)')
-ax2.set_title('Best Test MSE & Early-Stopping Epoch by Depth')
-ax2.set_xticks(depths); ax2.grid(True, ls='--', alpha=0.35, axis='y')
+    for ax, d in zip(axes, group_depths):
+        for ci, (cfg, color, ls) in enumerate(zip(configs, cfg_colors, cfg_styles)):
+            tr, te, stopped = results[d][ci]
+            epochs_x = range(1, len(te) + 1)
+            ax.plot(epochs_x, te, color=color, lw=1.5, ls=ls, label=cfg['label'])
+            # mark stopping epoch with a dot if early stopping was on
+            if cfg['patience'] is not None:
+                ax.axvline(stopped, color=color, lw=0.8, ls=':', alpha=0.6)
 
-fig.suptitle('Problem 9.2 — Varying Depth (1–10 hidden layers, 10 units each)', fontsize=12)
-plt.tight_layout(); plt.show()
+        ax.set_title(f'Depth = {d}', fontsize=10)
+        ax.set_xlabel('Epoch')
+        ax.set_xlim(0, EPOCHS)
+        ax.grid(True, ls='--', alpha=0.35)
+        if ax == axes[0]:
+            ax.set_ylabel('Test MSE (standardized Y)')
+
+    axes[-1].legend(fontsize=8, loc='upper right')
+    fig.suptitle(f'Problem 9.2 — {group_label} Networks (depth {d_lo}–{d_hi}): '
+                 f'Regularization Comparison', fontsize=11)
+    plt.tight_layout()
+    plt.show()
+
+# ── Figure 4: summary bar chart — best test MSE by depth and config ───────
+x      = np.arange(len(depths))
+width  = 0.2
+fig, ax = plt.subplots(figsize=(13, 5))
+
+for ci, (cfg, color) in enumerate(zip(configs, cfg_colors)):
+    best_tes = [min(results[d][ci][1]) for d in depths]
+    bars = ax.bar(x + ci * width, best_tes, width,
+                  label=cfg['label'], color=color, edgecolor='k', lw=0.5)
+
+ax.set_xlabel('Number of Hidden Layers')
+ax.set_ylabel('Best Test MSE (standardized Y)')
+ax.set_title('Problem 9.2 — Best Test MSE by Depth and Regularization Config')
+ax.set_xticks(x + 1.5 * width)
+ax.set_xticklabels([f'depth={d}' for d in depths])
+ax.legend(fontsize=9)
+ax.grid(True, ls='--', alpha=0.35, axis='y')
+plt.tight_layout()
+plt.show()
 ```
